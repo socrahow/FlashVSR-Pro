@@ -19,6 +19,9 @@ from tqdm import tqdm
 import torch
 from einops import rearrange
 
+import torch_npu
+from torch_npu.contrib import transfer_to_npu
+
 # Add project path
 current_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(current_dir)
@@ -142,6 +145,8 @@ def parse_args():
                        help="Output FPS (default: match input or 30 for images)")
     parser.add_argument("--quality", type=int, default=10,
                        help="Output video quality (0-10)")
+    parser.add_argument("--warmup_file", type=str, default="./inputs/example0.mp4",
+                       help="Warm up file path")
     
     # Other parameters
     parser.add_argument("--device", type=str, default="cuda",
@@ -197,7 +202,6 @@ def save_video_with_audio_piped(frames, output_path, audio_source, fps=30, quali
 
     # Approximation of quality to CRF/CQ: quality 10 -> crf 3, quality 5 -> crf 13, quality 0 -> crf 23
     # For NVENC, we use -cq (Constant Quality) and -rc vbr
-    
     if NVENC_AVAILABLE:
         # NVENC settings - optimized for speed
         vcodec = 'h264_nvenc'
@@ -245,12 +249,20 @@ def save_video_with_audio_piped(frames, output_path, audio_source, fps=30, quali
 
     try:
         process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        for frame in tqdm(frames, desc="Saving"):
+            frame = np.array(frame)
+            if frame.shape[:2] != (h, w):
+                warnings.warn(f"帧尺寸不匹配，跳过！期望: {w}x{h}, 实际: {frame.shape[1]}x{frame.shape[0]}")
+                continue
+            process.stdin.write(frame.tobytes())
+
     except FileNotFoundError:
         print("Error: ffmpeg not found for piping.")
         return False
-        
-    for frame in tqdm(frames, desc="Saving"):
-        process.stdin.write(np.array(frame).tobytes())
+    except BrokenPipeError:
+        print("\n[错误] FFmpeg 管道断开！通常是：帧尺寸不匹配、编码不支持、无写入权限")
+        return False
         
     out, err = process.communicate()
     
@@ -666,6 +678,115 @@ def init_pipeline(args):
     
     return pipe, vae_system_instance
 
+def warm_up(pipe, args):
+    print()
+    print("warm up start!!!")
+    # Setup dtype
+    dtype_map = {
+        "fp32": torch.float32,
+        "fp16": torch.float16,
+        "bf16": torch.bfloat16,
+    }
+    dtype = dtype_map.get(args.dtype, torch.bfloat16)
+
+    LQ, th, tw, F, fps, input_video_path, total_frames_orig, exact_h, exact_w = prepare_input_tensor(
+        args.warmup_file, 
+        scale=args.scale, 
+        dtype=dtype,
+        device=args.device
+    )
+    
+    pipeline_kwargs = {
+        "prompt": "", 
+        "negative_prompt": "", 
+        "cfg_scale": 1.0, 
+        "num_inference_steps": 1, 
+        "seed": args.seed,
+        "LQ_video": LQ, 
+        "num_frames": F, 
+        "height": th, 
+        "width": tw, 
+        "is_full_block": False, 
+        "if_buffer": True,
+        "topk_ratio": args.sparse_ratio * 768 * 1280 / (th * tw), 
+        "kv_ratio": args.kv_ratio,
+        "local_range": args.local_range,
+        "color_fix": args.color_fix,
+    }
+
+    # Add VAE tiling parameters (for full and tiny mode)
+    if args.tile_vae:
+        pipeline_kwargs["tiled"] = True
+        # Ensure we pass sensible tile_size and tile_stride for VAE
+        # args.tile_size is from CLI (default 256 for simple Tile Utils, but here for VAE it is latent size?)
+        # FlashVSRTiny default is (60, 104) ~= 480x832 pixels / 8
+        # If user provides explicit tile size, use it. Otherwise, let's pick a reasonable default or respect args.tile_size
+        
+        # NOTE: args.tile_size is typically 256. 256 * 8 = 2048 pixels. This is a very large tile for VAE.
+        # It's likely args.tile_size is meant for DiT pixel blocks in other contexts? 
+        # But 'apply_tiled_inference_simple' uses it as pixel size for DiT.
+        # For VAE here, 'tile_size' argument to __call__ expects Latent Size.
+        # If we use 256 output pixels -> 32 latent size.
+        # Let's assume if tile-dit is OFF, args.tile_size might be irrelevant or we should interpret it.
+        # If tile-dit is ON, args.tile_size is used for DiT.
+        
+        # Let's interpret args.tile_size as PIXEL size for consistency if tile-dit is ON?
+        # No, for VAE tiling, usually we want bigger chunks than DiT tiling. 
+        # Let's use a safe default if not specified, or derive from args.tile_size / 8
+        # If user didn't change default 256... 256/8 = 32. 
+        
+        # Actually, let's trust the defaults in the pipeline if user didn't specifying anything specific for VAE?
+        # But user might want to control it using CLI args.
+        # Let's pass args.tile_size // 8 if plausible.
+        
+        # Current logic: If tile-vae is ON, we want to enforce tiling.
+        # Let's update tile_size and tile_stride in pipeline_kwargs
+        
+        # Safely convert pixel tile size (args.tile_size) to latent size
+        # Assuming args.tile_size is "pixel size"
+        vae_tile_size_latent = max(32, args.tile_size // 8)
+        vae_overlap_latent = max(4, args.overlap // 8)
+        
+        pipeline_kwargs["tile_size"] = (vae_tile_size_latent, vae_tile_size_latent)
+        pipeline_kwargs["tile_stride"] = (vae_tile_size_latent - vae_overlap_latent, vae_tile_size_latent - vae_overlap_latent)
+        
+        print(f"VAE Tiling Enabled: tile_size (latent)={pipeline_kwargs['tile_size']}, stride={pipeline_kwargs['tile_stride']}")
+
+    if args.tile_dit:
+        print(f"Tiled DiT: tile_size={args.tile_size}, overlap={args.overlap}")
+
+        # Create a copy of pipeline_kwargs and remove LQ_video
+        tile_kwargs = pipeline_kwargs.copy()
+        tile_kwargs.pop('LQ_video', None)  # Remove LQ_video because it's already passed as a positional argument
+
+        # Handle potential collision of 'tile_size' argument
+        # pipeline_kwargs might contain 'tile_size' (tuple) for VAE if tile-vae is on.
+        # apply_tiled_inference_simple takes 'tile_size' (int) for DiT.
+        # To avoid error, we pop 'tile_size' from kwargs and pass it as 'tile_size_vae' if present.
+        vae_tile_size_tuple = tile_kwargs.pop('tile_size', None)
+        
+        # Tiled inference
+        apply_tiled_inference_simple(
+            pipe,
+            LQ,
+            tile_size=args.tile_size,
+            overlap=args.overlap,
+            tile_size_vae=vae_tile_size_tuple,
+            **tile_kwargs
+        )
+    else:
+        # print("Running inference...") # Controlled inside pipeline or tqdm
+        if args.mode == 'tiny-long':
+            msg = "Running inference (Streaming"
+            if args.tile_vae:
+                msg += " & VAE-tiled"
+            msg += ")..."
+        pipe(**pipeline_kwargs)
+    print("warm up end!!!")
+    print()
+
+
+
 def main():
     total_start_time = time.time()
     
@@ -751,6 +872,12 @@ def main():
     print(f"Mode: {args.mode}")
     # Prepare input
     print(f"Processing: {args.input}")
+
+    # Initialize pipeline with VAE manager
+    pipe, vae_instance = init_pipeline(args)
+    
+    # Warm up
+    warm_up(pipe, args)
     
     # Set dtype
     if args.dtype == "fp16":
@@ -770,15 +897,6 @@ def main():
     # Override FPS if specified by user
     if args.fps is not None:
         fps = args.fps
-    
-    # Initialize pipeline with VAE manager
-    pipe, vae_instance = init_pipeline(args)
-    
-    # Ensure LQ is on the correct device (it should be already if prepare_input_tensor kept it there)
-    # This is a no-op if already on device, but safe to keep.
-    if LQ.device.type != args.device:
-         print(f"Moving input to {args.device}...")
-         LQ = LQ.to(args.device)
     
     # Determine output file name
     input_name = os.path.basename(args.input.rstrip('/')).split('.')[0]
